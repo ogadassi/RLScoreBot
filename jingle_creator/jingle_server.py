@@ -53,6 +53,19 @@ CACHE_TTL = 600  # 10 minutes
 CACHE_DIR = Path(tempfile.gettempdir()) / "jingle_cache"
 CACHE_DIR.mkdir(exist_ok=True)
 
+# ─── YouTube Cookies (from YOUTUBE_COOKIES env var) ──────────────────────────
+# Set this in Render's Environment tab with the contents of a cookies.txt file
+# exported from your browser while logged into YouTube.
+COOKIE_FILE: Optional[Path] = None
+_raw_cookies = os.environ.get("YOUTUBE_COOKIES", "").strip()
+if _raw_cookies:
+    _cookie_path = CACHE_DIR / "yt_cookies.txt"
+    _cookie_path.write_text(_raw_cookies)
+    COOKIE_FILE = _cookie_path
+    log.info("YouTube cookies loaded from environment variable")
+else:
+    log.warning("YOUTUBE_COOKIES not set — YouTube may block requests from cloud IPs")
+
 
 def cache_key(url: str) -> str:
     return hashlib.md5(url.encode()).hexdigest()
@@ -100,13 +113,15 @@ async def run_command(cmd: list[str], error_msg: str = "Command failed") -> tupl
 
 async def fetch_video_info(url: str) -> dict:
     """Use yt-dlp --dump-json to get video metadata without downloading."""
-    stdout, _ = await run_command(
-        ["yt-dlp", "--dump-json", "--no-playlist",
-         "--js-runtimes", "node",
-         "--extractor-args", "youtube:player_client=ios,web",
-         url],
-        error_msg="Failed to fetch video info. Check the URL and try again"
-    )
+    cmd = [
+        "yt-dlp", "--dump-json", "--no-playlist",
+        "--js-runtimes", "node",
+        "--extractor-args", "youtube:player_client=ios,web",
+    ]
+    if COOKIE_FILE:
+        cmd += ["--cookies", str(COOKIE_FILE)]
+    cmd.append(url)
+    stdout, _ = await run_command(cmd, error_msg="Failed to fetch video info. Check the URL and try again")
     try:
         info = json.loads(stdout.decode())
         return {
@@ -131,20 +146,20 @@ async def download_audio(url: str) -> str:
     key = cache_key(url)
     output_template = str(CACHE_DIR / f"{key}.%(ext)s")
 
-    await run_command(
-        [
-            "yt-dlp",
-            "-x",
-            "--audio-format", "mp3",
-            "--audio-quality", "0",
-            "-o", output_template,
-            "--no-playlist",
-            "--js-runtimes", "node",
-            "--extractor-args", "youtube:player_client=ios,web",
-            url,
-        ],
-        error_msg="Failed to download audio"
-    )
+    cmd = [
+        "yt-dlp",
+        "-x",
+        "--audio-format", "mp3",
+        "--audio-quality", "0",
+        "-o", output_template,
+        "--no-playlist",
+        "--js-runtimes", "node",
+        "--extractor-args", "youtube:player_client=ios,web",
+    ]
+    if COOKIE_FILE:
+        cmd += ["--cookies", str(COOKIE_FILE)]
+    cmd.append(url)
+    await run_command(cmd, error_msg="Failed to download audio")
 
     # Find the file yt-dlp created
     matches = list(CACHE_DIR.glob(f"{key}.*"))
