@@ -115,7 +115,7 @@ async def fetch_video_info(url: str) -> dict:
     """Use yt-dlp --dump-json to get video metadata without downloading."""
     cmd = [
         "yt-dlp", "--dump-json", "--no-playlist",
-        "--js-runtimes", "node:/usr/local/bin/node",
+        "--js-runtimes", "node:/usr/bin/node",
         "--extractor-args", "youtube:player_client=web",
     ]
     if COOKIE_FILE:
@@ -153,7 +153,7 @@ async def download_audio(url: str) -> str:
         "--audio-quality", "0",
         "-o", output_template,
         "--no-playlist",
-        "--js-runtimes", "node:/usr/local/bin/node",
+        "--js-runtimes", "node:/usr/bin/node",
         "--extractor-args", "youtube:player_client=web",
     ]
     if COOKIE_FILE:
