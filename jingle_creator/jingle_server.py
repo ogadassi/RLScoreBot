@@ -112,18 +112,104 @@ async def run_command(cmd: list[str], error_msg: str = "Command failed") -> tupl
     return stdout, stderr
 
 
+# ─── Robust Audio & Metadata Extraction ────────────────────────────────────
+def sync_fetch_oembed(url: str) -> Optional[dict]:
+    """Fetch video metadata using YouTube's public oEmbed API."""
+    import urllib.request
+    import urllib.parse
+    try:
+        oembed_url = f"https://www.youtube.com/oembed?url={urllib.parse.quote(url)}&format=json"
+        req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return {
+                "title": data.get("title", "YouTube Audio"),
+                "duration": 0,  # oEmbed doesn't include duration
+                "thumbnail": data.get("thumbnail_url", ""),
+                "uploader": data.get("author_name", "YouTube"),
+                "webpage_url": url,
+            }
+    except Exception as e:
+        log.warning(f"oEmbed fetch failed: {e}")
+        return None
+
+
+def sync_fetch_cobalt(url: str, output_mp3_path: str) -> bool:
+    """Download YouTube audio using Cobalt API."""
+    import urllib.request
+    try:
+        api_url = "https://api.cobalt.tools/"
+        payload = json.dumps({
+            "url": url,
+            "downloadMode": "audio",
+            "audioFormat": "mp3",
+        }).encode("utf-8")
+
+        req = urllib.request.Request(
+            api_url,
+            data=payload,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            },
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            res_data = json.loads(resp.read().decode("utf-8"))
+
+        dl_url = res_data.get("url")
+        if not dl_url and "picker" in res_data:
+            items = res_data.get("picker", [])
+            if items:
+                dl_url = items[0].get("url")
+
+        if not dl_url:
+            log.warning(f"Cobalt response contained no download URL: {res_data}")
+            return False
+
+        log.info("Cobalt download URL obtained. Fetching audio stream...")
+        dl_req = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(dl_req, timeout=30) as audio_resp, open(output_mp3_path, "wb") as out_file:
+            while chunk := audio_resp.read(65536):
+                out_file.write(chunk)
+
+        if os.path.exists(output_mp3_path) and os.path.getsize(output_mp3_path) > 1000:
+            log.info(f"Cobalt download successful: {output_mp3_path}")
+            return True
+    except Exception as e:
+        log.warning(f"Cobalt download attempt failed: {e}")
+    return False
+
+
+async def get_audio_duration_ffprobe(file_path: str) -> float:
+    """Get exact duration in seconds of an audio file using ffprobe."""
+    try:
+        stdout, _ = await run_command(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", file_path],
+            error_msg="ffprobe failed"
+        )
+        return float(stdout.decode().strip())
+    except Exception as e:
+        log.warning(f"ffprobe duration check failed: {e}")
+        return 0.0
+
+
 async def fetch_video_info(url: str) -> dict:
-    """Use yt-dlp --dump-json to get video metadata without downloading."""
+    """Fetch video metadata with yt-dlp (android client) and fallback to oEmbed."""
+    # Strategy 1: Try yt-dlp with android player client (bypasses n-challenge)
     cmd = [
         "yt-dlp", "--dump-json", "--no-playlist",
         "--js-runtimes", "node:/usr/bin/node",
-        "--extractor-args", "youtube:player_client=tv_embedded,mweb,web",
+        "--extractor-args", "youtube:player_client=android,web",
     ]
     if COOKIE_FILE:
         cmd += ["--cookies", str(COOKIE_FILE)]
     cmd.append(url)
-    stdout, _ = await run_command(cmd, error_msg="Failed to fetch video info. Check the URL and try again")
+
     try:
+        stdout, _ = await run_command(cmd, error_msg="yt-dlp info command failed")
         info = json.loads(stdout.decode())
         return {
             "title": info.get("title", "Unknown"),
@@ -132,37 +218,80 @@ async def fetch_video_info(url: str) -> dict:
             "uploader": info.get("uploader", "Unknown"),
             "webpage_url": info.get("webpage_url", url),
         }
-    except json.JSONDecodeError:
-        raise HTTPException(status_code=500, detail="Failed to parse video info")
+    except Exception as err:
+        log.warning(f"yt-dlp fetch_video_info failed ({err}). Trying oEmbed fallback...")
+
+    # Strategy 2: Fallback to YouTube oEmbed API
+    oembed = await asyncio.to_thread(sync_fetch_oembed, url)
+    if oembed:
+        # Pre-download audio to measure duration via ffprobe if possible
+        try:
+            audio_path = await download_audio(url)
+            dur = await get_audio_duration_ffprobe(audio_path)
+            oembed["duration"] = dur or 300.0
+        except Exception:
+            oembed["duration"] = 300.0  # Default 5-minute fallback duration
+        return oembed
+
+    raise HTTPException(status_code=400, detail="Failed to fetch video info. Please verify the YouTube URL.")
 
 
 async def download_audio(url: str) -> str:
-    """Download audio from YouTube, caching by URL. Returns path to audio file."""
+    """Download audio from YouTube using Cobalt API -> Android yt-dlp -> Standard yt-dlp."""
     cached = get_cached_audio(url)
     if cached:
         log.info(f"Cache hit for {url[:60]}")
         return cached
 
-    log.info(f"Downloading audio: {url[:60]}")
+    log.info(f"Downloading audio for: {url[:60]}")
     key = cache_key(url)
-    output_template = str(CACHE_DIR / f"{key}.%(ext)s")
+    dest_path = str(CACHE_DIR / f"{key}.mp3")
 
-    cmd = [
-        "yt-dlp",
-        "-x",
+    # Strategy A: Try Cobalt API first
+    cobalt_success = await asyncio.to_thread(sync_fetch_cobalt, url, dest_path)
+    if cobalt_success:
+        store_cached_audio(url, dest_path)
+        return dest_path
+
+    # Strategy B: Try yt-dlp with android player client
+    log.info("Trying yt-dlp (android client)...")
+    output_template = str(CACHE_DIR / f"{key}.%(ext)s")
+    cmd_android = [
+        "yt-dlp", "-x",
+        "--audio-format", "mp3",
+        "--audio-quality", "0",
+        "-o", output_template,
+        "--no-playlist",
+        "--extractor-args", "youtube:player_client=android,web",
+        url,
+    ]
+    try:
+        await run_command(cmd_android, error_msg="yt-dlp android client failed")
+        matches = list(CACHE_DIR.glob(f"{key}.*"))
+        if matches:
+            path = str(matches[0])
+            store_cached_audio(url, path)
+            log.info(f"yt-dlp android download successful: {path}")
+            return path
+    except Exception as e:
+        log.warning(f"yt-dlp android client strategy failed: {e}")
+
+    # Strategy C: Standard yt-dlp with cookies & node JS runtime
+    log.info("Trying standard yt-dlp with cookies...")
+    cmd_standard = [
+        "yt-dlp", "-x",
         "--audio-format", "mp3",
         "--audio-quality", "0",
         "-o", output_template,
         "--no-playlist",
         "--js-runtimes", "node:/usr/bin/node",
-        "--extractor-args", "youtube:player_client=tv_embedded,mweb,web",
     ]
     if COOKIE_FILE:
-        cmd += ["--cookies", str(COOKIE_FILE)]
-    cmd.append(url)
-    await run_command(cmd, error_msg="Failed to download audio")
+        cmd_standard += ["--cookies", str(COOKIE_FILE)]
+    cmd_standard.append(url)
 
-    # Find the file yt-dlp created
+    await run_command(cmd_standard, error_msg="All YouTube download strategies failed")
+
     matches = list(CACHE_DIR.glob(f"{key}.*"))
     if not matches:
         raise HTTPException(status_code=500, detail="Audio download produced no file")
