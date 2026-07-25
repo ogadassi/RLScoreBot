@@ -101,7 +101,7 @@ async def run_command(cmd: list[str], error_msg: str = "Command failed") -> tupl
 async def fetch_video_info(url: str) -> dict:
     """Use yt-dlp --dump-json to get video metadata without downloading."""
     stdout, _ = await run_command(
-        ["yt-dlp", "--dump-json", "--no-playlist", url],
+        ["yt-dlp", "--dump-json", "--no-playlist", "--js-runtimes", "node", url],
         error_msg="Failed to fetch video info. Check the URL and try again"
     )
     try:
@@ -136,6 +136,7 @@ async def download_audio(url: str) -> str:
             "--audio-quality", "0",
             "-o", output_template,
             "--no-playlist",
+            "--js-runtimes", "node",
             url,
         ],
         error_msg="Failed to download audio"
