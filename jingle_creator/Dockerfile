@@ -2,7 +2,7 @@ FROM python:3.11-slim
 
 # Install ffmpeg system-wide (Railway runs Linux, no ffmpeg.exe)
 RUN apt-get update && \
-    apt-get install -y ffmpeg && \
+    apt-get install -y ffmpeg nodejs && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
