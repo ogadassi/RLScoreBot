@@ -60,9 +60,10 @@ COOKIE_FILE: Optional[Path] = None
 _raw_cookies = os.environ.get("YOUTUBE_COOKIES", "").strip()
 if _raw_cookies:
     _cookie_path = CACHE_DIR / "yt_cookies.txt"
-    _cookie_path.write_text(_raw_cookies)
+    # Normalize line endings to Unix (LF) — Windows CRLF breaks cookie parsing
+    _cookie_path.write_text(_raw_cookies.replace("\r\n", "\n").replace("\r", "\n"))
     COOKIE_FILE = _cookie_path
-    log.info("YouTube cookies loaded from environment variable")
+    log.info(f"YouTube cookies loaded ({_cookie_path.stat().st_size} bytes)")
 else:
     log.warning("YOUTUBE_COOKIES not set — YouTube may block requests from cloud IPs")
 
@@ -116,7 +117,7 @@ async def fetch_video_info(url: str) -> dict:
     cmd = [
         "yt-dlp", "--dump-json", "--no-playlist",
         "--js-runtimes", "node:/usr/bin/node",
-        "--extractor-args", "youtube:player_client=web",
+        "--extractor-args", "youtube:player_client=tv_embedded,mweb,web",
     ]
     if COOKIE_FILE:
         cmd += ["--cookies", str(COOKIE_FILE)]
@@ -154,7 +155,7 @@ async def download_audio(url: str) -> str:
         "-o", output_template,
         "--no-playlist",
         "--js-runtimes", "node:/usr/bin/node",
-        "--extractor-args", "youtube:player_client=web",
+        "--extractor-args", "youtube:player_client=tv_embedded,mweb,web",
     ]
     if COOKIE_FILE:
         cmd += ["--cookies", str(COOKIE_FILE)]
@@ -235,6 +236,52 @@ async def serve_index():
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.get("/api/debug")
+async def debug():
+    """Diagnostic endpoint — shows runtime environment info."""
+    import shutil
+    node_path = shutil.which("node")
+    node_ver = None
+    if node_path:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                node_path, "--version",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            out, _ = await proc.communicate()
+            node_ver = out.decode().strip()
+        except Exception as e:
+            node_ver = f"error: {e}"
+
+    ytdlp_ver = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "yt-dlp", "--version",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        out, _ = await proc.communicate()
+        ytdlp_ver = out.decode().strip()
+    except Exception as e:
+        ytdlp_ver = f"error: {e}"
+
+    cookie_info = None
+    if COOKIE_FILE and COOKIE_FILE.exists():
+        lines = COOKIE_FILE.read_text().splitlines()
+        cookie_info = {
+            "size_bytes": COOKIE_FILE.stat().st_size,
+            "line_count": len(lines),
+            "first_line": lines[0] if lines else "(empty)",
+        }
+
+    return {
+        "node_path": node_path,
+        "node_version": node_ver,
+        "ytdlp_version": ytdlp_ver,
+        "cookie_file": str(COOKIE_FILE) if COOKIE_FILE else None,
+        "cookie_info": cookie_info,
+    }
 
 
 @app.post("/api/fetch-info")
