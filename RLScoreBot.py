@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 import utils
 import logger
 import score_detector
+import normalize_sounds
 
 load_dotenv()
 DISCORD_TOKEN  = os.getenv("DISCORD_TOKEN")
@@ -184,6 +185,11 @@ async def help_cmd(ctx):
     embed.add_field(
         name=">refresh",
         value="[Owner] Reload sounds from disk without restarting",
+        inline=False,
+    )
+    embed.add_field(
+        name=">normalize",
+        value="[Owner] Normalize all sounds to -14 LUFS",
         inline=False,
     )
     embed.add_field(
@@ -365,6 +371,56 @@ async def refresh_cmd(ctx):
     sounds = scan_sounds()
     logger.success(f"Sound library refreshed: {len(sounds)} sounds loaded")
     await ctx.send(f"✅ Sound library reloaded! **{len(sounds)}** sounds active.")
+
+
+@bot.command(name="normalize", help="Normalize all sounds to -14 LUFS")
+@owner_only()
+async def normalize_cmd(ctx):
+    sounds_dir = utils.full_path(SOUNDS_DIR_NAME)
+    files = [
+        f for f in sorted(os.listdir(sounds_dir))
+        if os.path.splitext(f)[1].lower() in normalize_sounds.SUPPORTED_EXTS
+    ] if os.path.isdir(sounds_dir) else []
+
+    if not files:
+        await ctx.send("❌ No audio files found in the sounds folder.")
+        return
+
+    status_msg = await ctx.send(f"🔊 Normalizing **{len(files)}** tracks to **-14 LUFS**... this may take a moment.")
+
+    ok_count = 0
+    err_count = 0
+    failed_names = []
+
+    loop = asyncio.get_event_loop()
+    for filename in files:
+        path = os.path.join(sounds_dir, filename)
+        success, msg = await loop.run_in_executor(
+            None, functools.partial(normalize_sounds.normalize_file, path, -14.0)
+        )
+        if success:
+            ok_count += 1
+        else:
+            err_count += 1
+            failed_names.append(filename)
+            logger.error(f"Normalize failed for {filename}: {msg}")
+
+    embed = discord.Embed(
+        title="🔊 Normalization Complete",
+        color=discord.Color.green() if err_count == 0 else discord.Color.orange(),
+    )
+    embed.add_field(name="✅ Normalized", value=str(ok_count), inline=True)
+    embed.add_field(name="❌ Failed", value=str(err_count), inline=True)
+    if failed_names:
+        embed.add_field(
+            name="Failed Files",
+            value="\n".join(f"`{n}`" for n in failed_names[:10]),
+            inline=False,
+        )
+    embed.set_footer(text="Target: -14 LUFS")
+
+    await status_msg.delete()
+    await ctx.send(embed=embed)
 
 
 @bot.command(name="test", help="Run diagnostic self-test")
