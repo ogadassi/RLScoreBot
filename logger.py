@@ -9,8 +9,8 @@ import sys
 import io
 # Force UTF-8 output on Windows so box-drawing / emoji chars don't crash
 if hasattr(sys.stdout, 'buffer'):
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace', line_buffering=True)
+    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace', line_buffering=True)
 from datetime import datetime
 from colorama import init, Fore, Back, Style
 
@@ -83,10 +83,11 @@ def goal(score_before: int, score_after: int):
     print()
 
 
-def playing(filename: str):
+def playing(filename: str, sad: bool = False):
     """Fired when audio starts playing."""
     name = filename.rsplit(".", 1)[0]   # strip extension for cleaner display
-    print(_line(_MAGENTA, "♪", "PLAYING", _MAGENTA + Style.BRIGHT + f'"{name}"'))
+    suffix = _GREY + "  (sad version)" if sad else ""
+    print(_line(_MAGENTA, "♪", "PLAYING", _MAGENTA + Style.BRIGHT + f'"{name}"' + suffix))
 
 
 def detection(state: str, detail: str = ""):

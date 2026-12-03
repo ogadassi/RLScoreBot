@@ -14,6 +14,7 @@ __pycache__/
 
 # Local User Data & Debug Captures
 stats.json
+statuses.json
 debug_capture.png
 
 # System & OS Files

@@ -5,7 +5,7 @@ from PIL import Image
 print("Capturing debug image...")
 try:
     # Get the processed image
-    img = score_detector.get_score_img()
+    img, _ = score_detector.get_score_img()
     print("Capture successful!")
     
     # Save it so user can see

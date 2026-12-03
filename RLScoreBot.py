@@ -49,6 +49,50 @@ def save_stats(data):
 
 _stats = load_stats()
 
+_statuses_path = utils.full_path("statuses.json")
+DEFAULT_STATUSES = [
+    "Watching Rocket League ⚽",
+    "What a save!",
+    "Calculated.",
+    "Centering...",
+    "Defending...",
+    "Nice shot!",
+    "Great pass!",
+    "Holy cow!",
+    "Close one!",
+    "This is Rocket League!",
+]
+
+def load_statuses():
+    if os.path.isfile(_statuses_path):
+        try:
+            with open(_statuses_path, encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list) and data:
+                    return data
+        except Exception:
+            pass
+    return list(DEFAULT_STATUSES)
+
+def save_status(new_status: str):
+    if not new_status or not new_status.strip():
+        return
+    status_text = new_status.strip()
+    statuses = load_statuses()
+    if status_text not in statuses:
+        statuses.append(status_text)
+        if len(statuses) > 100:
+            statuses = statuses[-100:]
+        try:
+            with open(_statuses_path, "w", encoding="utf-8") as f:
+                json.dump(statuses, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            logger.error(f"Failed to save statuses.json: {e}")
+
+def get_fallback_status():
+    statuses = load_statuses()
+    return random.choice(statuses) if statuses else "Watching Rocket League ⚽"
+
 def record_goal():
     global _session_goals, _stats
     _session_goals += 1
@@ -85,7 +129,13 @@ def random_sound():
         return None
     return random.choice(list(sounds.values()))
 
-def play_sound(voice_client, sound_filename):
+# "Sad version" for the other team's goals: play at SAD_SPEED of normal speed
+# with the pitch dropping along with it, like a slowed-down record. Converting
+# to 48 kHz first means every file gets the same effect whatever its own rate.
+SAD_SPEED  = 0.8
+SAD_FILTER = f"aresample=48000,asetrate={int(48000 * SAD_SPEED)},aresample=48000"
+
+def play_sound(voice_client, sound_filename, sad=False):
     if not voice_client or not voice_client.is_connected():
         logger.warn("Voice client not connected.")
         return
@@ -107,21 +157,24 @@ def play_sound(voice_client, sound_filename):
     voice_client.play(discord.FFmpegPCMAudio(
         executable=ffmpeg_path,
         source=sound_path,
+        options=f'-af "{SAD_FILTER}"' if sad else None,
     ))
-    logger.playing(sound_filename)
+    logger.playing(sound_filename, sad=sad)
 
 intents = discord.Intents.default()
 intents.voice_states    = True
 intents.message_content = True
+intents.members         = True
 
 bot = commands.Bot(command_prefix=">", intents=intents, help_command=None)
 
 # ── State flags ───────────────────────────────────────────────────────────────
 # Set True only when the owner runs >leave — prevents auto-rejoin until RL
 # restarts. Automatically cleared on the next RL launch detection.
-bot._manual_leave    = False
-bot._rl_was_running  = False   # tracks previous RL running state
-bot._is_connecting   = False   # prevents overlapping connect attempts
+bot._manual_leave     = False
+bot._rl_was_running   = False   # tracks previous RL running state
+bot._is_connecting    = False   # prevents overlapping connect attempts
+bot._is_shutting_down = False   # prevents re-entrant events during shutdown
 
 def is_rl_running():
     try:
@@ -163,8 +216,13 @@ async def help_cmd(ctx):
         inline=False,
     )
     embed.add_field(
-        name=">play [sound]",
-        value="Play a specific sound or a random sound if no name given",
+        name=">play [name or number]",
+        value="Play a specific sound by name/number, or random if omitted (e.g. `>play 49` or `>play marg`)",
+        inline=False,
+    )
+    embed.add_field(
+        name=">sad [name]",
+        value="Play the sad (slowed, pitched-down) version of a sound — what plays when the other team scores",
         inline=False,
     )
     embed.add_field(
@@ -251,7 +309,7 @@ async def leave_cmd(ctx):
         await ctx.send("⚠️ I'm not in a voice channel.")
 
 
-@bot.command(name="play", help="Play a sound by name or random if omitted")
+@bot.command(name="play", help="Play a sound by number, name, or random if omitted")
 async def play_cmd(ctx, *, sound_name: str = None):
     voice_client = ctx.guild.voice_client
     if not voice_client or not voice_client.is_connected():
@@ -266,6 +324,20 @@ async def play_cmd(ctx, *, sound_name: str = None):
         play_sound(voice_client, chosen)
         await ctx.send(f"🎵 Playing random sound: **`{chosen}`**")
         return
+
+    # Check if user requested a sound by number (e.g. ">play 49" or ">play #49")
+    clean_num = re.sub(r'^[#№]\s*', '', sound_name.strip())
+    if clean_num.isdigit():
+        idx = int(clean_num)
+        sorted_sounds = sorted(sounds.values())
+        if 1 <= idx <= len(sorted_sounds):
+            chosen = sorted_sounds[idx - 1]
+            play_sound(voice_client, chosen)
+            await ctx.send(f"🎵 Playing **#{idx}**: **`{chosen}`**")
+            return
+        else:
+            await ctx.send(f"❌ Sound number `#{idx}` is out of range (1–{len(sorted_sounds)}). Use `>list` to see available sounds.")
+            return
 
     norm = normalize_name(sound_name)
     if norm in sounds:
@@ -283,6 +355,26 @@ async def play_cmd(ctx, *, sound_name: str = None):
             await ctx.send(f"🎵 Playing closest match: **`{matched_file}`**")
         else:
             await ctx.send(f"❌ Sound `'{sound_name}'` not found. Use `>list` to see available sounds.")
+
+
+@bot.command(name="sad", help="Play the sad (slowed, pitched-down) version of a sound")
+async def sad_cmd(ctx, *, sound_name: str = None):
+    voice_client = ctx.guild.voice_client
+    if not voice_client or not voice_client.is_connected():
+        await ctx.send("❌ I'm not in a voice channel! Use `>join` first.")
+        return
+
+    if sound_name is None:
+        chosen = random_sound()
+    else:
+        norm = normalize_name(sound_name)
+        chosen = sounds.get(norm) or next((v for k, v in sounds.items() if norm in k), None)
+
+    if not chosen:
+        await ctx.send(f"❌ Sound `'{sound_name}'` not found. Use `>list` to see available sounds.")
+        return
+    play_sound(voice_client, chosen, sad=True)
+    await ctx.send(f"😢 Playing sad version: **`{chosen}`**")
 
 
 @bot.command(name="list", help="List all available sound files")
@@ -528,66 +620,79 @@ async def test_cmd(ctx):
 
 # ── Goal Detection Loop ───────────────────────────────────────────────────────
 
-consecutive_frames  = 0
-last_detected_idx   = -1
-current_game_score  = -1
+class ScoreTracker:
+    """
+    Follows one team's score box. A new reading only counts once it has been
+    seen on 3 reads in a row; update() returns True when that team scored.
+    """
+    def __init__(self, name):
+        self.name = name
+        self.consecutive_frames = 0
+        self.last_detected_idx  = -1
+        self.score              = -1
+
+    def update(self, best_match, best_match_idx):
+        if best_match <= score_detector.SAVED_IMAGE_SIMILARITY_THRESHOLD:
+            self.consecutive_frames = 0
+            self.last_detected_idx  = -1
+            return False
+
+        if best_match_idx == self.last_detected_idx:
+            self.consecutive_frames += 1
+        else:
+            self.consecutive_frames = 1
+            self.last_detected_idx  = best_match_idx
+
+        if self.consecutive_frames < 3:
+            return False
+
+        if self.score == -1:
+            self.score = best_match_idx
+            logger.detection("Initialized", f"{self.name} score = {self.score}")
+            return False
+
+        if best_match_idx == 0:
+            if self.score != 0:
+                logger.detection("Game reset", f"{self.name} score → 0")
+                self.score = 0
+            return False
+
+        if best_match_idx == self.score + 1:
+            self.score = best_match_idx
+            self.consecutive_frames = 0
+            return True
+
+        if best_match_idx != self.score:
+            self.consecutive_frames = 0
+        return False
+
+
+our_score   = ScoreTracker("our")     # left box: your team → normal sound
+their_score = ScoreTracker("their")   # right box: other team → sad sound
 
 @tasks.loop(seconds=0.1)
 async def check_goal(guild):
-    global consecutive_frames, last_detected_idx, current_game_score
-
     voice_client = guild.voice_client
     if not voice_client or not voice_client.is_connected():
         return
 
     try:
-        # score_detector.get_score_img() handles window detection, cropping,
+        # score_detector.best_match() handles window detection, cropping,
         # resizing, and PIL processing — raises RuntimeError if RL is not
         # focused/foreground, which we silently ignore.
-        img = score_detector.get_score_img()
+        ours   = await asyncio.to_thread(score_detector.best_match, "left")
+        theirs = await asyncio.to_thread(score_detector.best_match, "right")
 
-        best_match     = -1.0
-        best_match_idx = -1
-        for i, saved_img in enumerate(score_detector.SAVED_IMAGES):
-            score = score_detector.compare_images(img, saved_img)
-            if score > best_match:
-                best_match     = score
-                best_match_idx = i
+        before = our_score.score
+        if our_score.update(*ours):
+            logger.goal(before, our_score.score)
+            record_goal()
+            play_sound(voice_client, random_sound())
 
-        if best_match > score_detector.SAVED_IMAGE_SIMILARITY_THRESHOLD:
-            if best_match_idx == last_detected_idx:
-                consecutive_frames += 1
-            else:
-                consecutive_frames = 1
-                last_detected_idx  = best_match_idx
-
-            if consecutive_frames >= 3:
-                if current_game_score == -1:
-                    current_game_score = best_match_idx
-                    logger.detection("Initialized", f"score = {current_game_score}")
-                    return
-
-                if best_match_idx == 0:
-                    if current_game_score != 0:
-                        logger.detection("Game reset", "score → 0")
-                        current_game_score = 0
-                    return
-
-                if best_match_idx == current_game_score + 1:
-                    logger.goal(current_game_score, best_match_idx)
-                    current_game_score = best_match_idx
-                    record_goal()
-                    play_sound(voice_client, random_sound())
-                    consecutive_frames = 0
-                    return
-
-                if best_match_idx == current_game_score:
-                    return
-
-                consecutive_frames = 0
-        else:
-            consecutive_frames = 0
-            last_detected_idx  = -1
+        before = their_score.score
+        if their_score.update(*theirs):
+            logger.detection("Their goal", f"score {before} → {their_score.score}")
+            play_sound(voice_client, random_sound(), sad=True)
 
     except RuntimeError:
         # RL not focused / minimized — silent, expected during normal use
@@ -692,12 +797,19 @@ async def fetch_random_chat_history(guild):
         return None
 
 
+GEMINI_FALLBACK_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
+    "gemini-3.7-flash",
+]
+
 async def generate_status_from_chat(chat_text: str, api_key: str) -> str:
     if not api_key:
         logger.warn("Gemini API key is missing. Cannot generate status.")
         return None
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key={api_key}"
     payload = {
         "contents": [{
             "parts": [{
@@ -717,49 +829,54 @@ async def generate_status_from_chat(chat_text: str, api_key: str) -> str:
 
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.post(url, json=payload, timeout=30) as response:
-                if response.status == 200:
-                    data = await response.json()
-                    candidates = data.get('candidates', [])
-                    if not candidates:
-                        logger.warn("Gemini returned no status candidates.")
-                        return None
+            for model_name in GEMINI_FALLBACK_MODELS:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+                try:
+                    async with session.post(url, json=payload, timeout=15) as response:
+                        if response.status == 200:
+                            data = await response.json()
+                            candidates = data.get('candidates', [])
+                            if not candidates:
+                                continue
 
-                    candidate = candidates[0]
-                    content = candidate.get('content')
-                    if not content or not content.get('parts'):
-                        return None
+                            candidate = candidates[0]
+                            content = candidate.get('content')
+                            if not content or not content.get('parts'):
+                                continue
 
-                    status_text = content['parts'][0]['text'].strip()
-                    lines = [l.strip().lstrip('*').lstrip('>').strip() for l in status_text.splitlines() if l.strip()]
-                    clean_text = lines[0] if lines else status_text
-                    if (clean_text.startswith('"') and clean_text.endswith('"')) or (clean_text.startswith("'") and clean_text.endswith("'")):
-                        clean_text = clean_text[1:-1].strip()
-                    return clean_text[:120]
-                else:
-                    err = await response.text()
-                    logger.error(f"Gemini API returned status {response.status}: {err[:150]}")
-                    return None
+                            status_text = content['parts'][0]['text'].strip()
+                            lines = [l.strip().lstrip('*').lstrip('>').strip() for l in status_text.splitlines() if l.strip()]
+                            clean_text = lines[0] if lines else status_text
+                            if (clean_text.startswith('"') and clean_text.endswith('"')) or (clean_text.startswith("'") and clean_text.endswith("'")):
+                                clean_text = clean_text[1:-1].strip()
+                            return clean_text[:120]
+                        else:
+                            logger.warn(f"Gemini model '{model_name}' returned status {response.status}. Trying fallback model...")
+                except Exception as e:
+                    logger.warn(f"Error calling model '{model_name}': {e}. Trying fallback model...")
+                    continue
     except Exception as e:
         logger.error(f"Error calling Gemini API: {e}")
         return None
 
+    logger.error("All Gemini fallback models exhausted.")
+    return None
+
 
 async def update_bot_status(guild):
-    if not GEMINI_API_KEY:
-        logger.warn("GEMINI_API_KEY not found in .env. Custom status disabled.")
-        return None
-
     logger.info("Syncing custom status with random chat history...")
-    chat_log = await fetch_random_chat_history(guild)
-    if not chat_log:
-        logger.warn("No chat log fetched. Skipping status sync.")
-        return None
+    status_text = None
 
-    status_text = await generate_status_from_chat(chat_log, GEMINI_API_KEY)
+    if GEMINI_API_KEY:
+        chat_log = await fetch_random_chat_history(guild)
+        if chat_log:
+            status_text = await generate_status_from_chat(chat_log, GEMINI_API_KEY)
+            if status_text:
+                save_status(status_text)
+
     if not status_text:
-        logger.warn("Could not generate status from chat history.")
-        return None
+        status_text = get_fallback_status()
+        logger.info(f'Using cached/fallback status: "{status_text}"')
 
     activity = discord.CustomActivity(name=status_text)
     await bot.change_presence(activity=activity)
@@ -775,120 +892,131 @@ async def auto_status_loop():
             break
 
 
+# ── Voice Auto-Join Helper ───────────────────────────────────────────────────
+
+async def auto_join_owner(target_guild=None):
+    """
+    Connects the bot to the owner's voice channel across all guilds (or target_guild).
+    Moves to the owner's channel if the bot is already connected elsewhere.
+    Only auto-joins if Rocket League is running.
+    """
+    if not OWNER_ID:
+        return
+    if bot._manual_leave or bot._is_connecting or bot._is_shutting_down:
+        return
+    if not is_rl_running():
+        return
+
+    guilds = [target_guild] if target_guild else bot.guilds
+    for guild in guilds:
+        if not guild:
+            continue
+        owner = guild.get_member(OWNER_ID)
+        if not owner:
+            try:
+                owner = await guild.fetch_member(OWNER_ID)
+            except Exception:
+                continue
+
+        if not owner or not owner.voice or not owner.voice.channel:
+            continue
+
+        owner_channel = owner.voice.channel
+        current_vc = guild.voice_client
+
+        # Bot is already connected (or connecting) in the target channel
+        if current_vc and current_vc.channel and current_vc.channel.id == owner_channel.id:
+            if current_vc.is_connected() and is_rl_running() and not check_goal.is_running():
+                check_goal.start(guild)
+                logger.info("Goal detection loop started automatically.")
+            return
+
+        bot._is_connecting = True
+        try:
+            if current_vc and (current_vc.is_connected() or getattr(current_vc, 'is_connecting', lambda: False)()):
+                await current_vc.move_to(owner_channel)
+                logger.success(f"Followed owner to voice channel: {owner_channel.name}")
+            else:
+                await owner_channel.connect(reconnect=True)
+                logger.success(f"Auto-joined voice channel: {owner_channel.name}")
+
+            if is_rl_running() and not check_goal.is_running():
+                check_goal.start(guild)
+                logger.info("Goal detection loop started automatically.")
+        except discord.ClientException:
+            # Already connected / transition in flight
+            pass
+        except Exception as e:
+            logger.error(f"Failed to auto-join/move to voice channel: {e}")
+        finally:
+            bot._is_connecting = False
+        break
+
+
 # ── Game Monitor Loop ─────────────────────────────────────────────────────────
 
 @tasks.loop(seconds=2)
 async def monitor_game_status():
     """
-    Watches RocketLeague.exe:
-    - When RL starts: auto-join the owner's VC and start goal detection.
-    - When RL stops: stop goal detection, disconnect VC, and exit.
-
-    Edge cases handled:
-    - 60-second startup grace period (bot may launch before RL is detected).
-    - _manual_leave: respects >leave command during a session, but resets on
-      the next RL launch so the bot rejoins automatically next game.
-    - _is_connecting: prevents overlapping connect() coroutines.
-    - If owner switches VC while bot is already connected, bot follows.
+    Watches RocketLeague.exe and keeps voice connection synced:
+    - Automatically checks and ensures bot is in owner's VC while RL is running.
+    - When RL starts: start goal detection loop.
+    - When RL stops (after having been running): stop goal detection, disconnect VC, and exit.
     """
+    if bot._is_shutting_down:
+        return
+
     rl_running = is_rl_running()
 
-    # ── RL just stopped ───────────────────────────────────────────────────────
+    # ── RL just stopped (was running previously during this session) ───────────
     if not rl_running and bot._rl_was_running:
         logger.warn("Rocket League closed. Shutting down bot gracefully...")
+        bot._is_shutting_down = True
         bot._rl_was_running = False
 
         if check_goal.is_running():
             check_goal.stop()
 
-        voice_client = discord.utils.get(bot.voice_clients)
-        if voice_client and voice_client.is_connected():
-            try:
-                await voice_client.disconnect(force=True)
-                logger.info("Disconnected from voice channel on RL shutdown.")
-            except Exception:
-                pass
+        for vc in list(bot.voice_clients):
+            if vc and vc.is_connected():
+                try:
+                    await vc.disconnect(force=True)
+                    logger.info("Disconnected from voice channel on RL shutdown.")
+                except Exception:
+                    pass
 
         await asyncio.sleep(0.5)
-        # os._exit(2) is a direct OS call — it cannot be cancelled or intercepted
-        # by asyncio task cancellation, unlike sys.exit(). The finally block ensures
-        # it fires even if bot.close() raises CancelledError.
         try:
             await bot.close()
         finally:
-            os._exit(2)
-
-    # ── Startup grace period: don't act on "not running" before we've ever seen RL
-    uptime = (_dt.now() - _bot_start_time).total_seconds()
-    if not rl_running and not bot._rl_was_running and uptime < 60:
-        return
-
-    # ── RL not running and grace period expired → shutdown
-    if not rl_running and not bot._rl_was_running:
-        logger.warn("Rocket League was never detected within 60s of bot start. Shutting down.")
-        try:
-            await bot.close()
-        finally:
-            os._exit(2)
+            os._exit(0)
 
     # ── RL is running ─────────────────────────────────────────────────────────
     if rl_running:
-        # First time we detect RL this run: clear the manual-leave flag so the
-        # bot auto-joins fresh each RL launch.
         if not bot._rl_was_running:
-            logger.info("Rocket League detected. Auto-join enabled.")
+            logger.info("Rocket League detected. Goal detection enabled.")
             bot._rl_was_running = True
-            bot._manual_leave   = False   # reset so new session auto-joins
+            bot._manual_leave   = False
 
-        # Don't try to join if the owner manually left or we're mid-connect
-        if bot._manual_leave or bot._is_connecting:
-            return
-
-        for guild in bot.guilds:
-            owner = guild.get_member(OWNER_ID)
-            if not owner:
-                continue
-
-            current_vc = guild.voice_client
-
-            # Owner is not in any VC right now
-            if not owner.voice or not owner.voice.channel:
-                continue
-
-            owner_channel = owner.voice.channel
-
-            # Bot is already in the correct channel — nothing to do
-            if current_vc and current_vc.is_connected() and current_vc.channel.id == owner_channel.id:
-                # Make sure the goal loop is running
-                if not check_goal.is_running():
-                    check_goal.start(guild)
-                    logger.info("Goal detection loop restarted (was stopped).")
-                return
-
-            # Bot is in the wrong channel → follow the owner
-            bot._is_connecting = True
-            try:
-                if current_vc and current_vc.is_connected():
-                    await current_vc.move_to(owner_channel)
-                    logger.success(f"Followed owner to: {owner_channel.name}")
-                else:
-                    await owner_channel.connect(reconnect=True)
-                    logger.success(f"Auto-joined voice channel: {owner_channel.name}")
-
-                if not check_goal.is_running():
-                    check_goal.start(guild)
-                    logger.info("Goal detection loop started automatically.")
-            except Exception as e:
-                logger.error(f"Failed to auto-join/move: {e}")
-            finally:
-                bot._is_connecting = False
-            break  # only act on the first guild
+        # Continuously ensure bot is in voice channel with owner while RL is running
+        await auto_join_owner()
 
 
 @bot.event
 async def on_voice_state_update(member, before, after):
-    """Auto-disconnect from voice channel if no human members remain."""
-    for vc in bot.voice_clients:
+    """Auto-join/follow owner when they change voice state, and auto-disconnect when channel is empty."""
+    if bot._is_shutting_down:
+        return
+
+    # 1. If owner joins a VC or moves between VCs, auto-follow them (only if RL is running)
+    if member.id == OWNER_ID:
+        if after.channel is not None and before.channel != after.channel:
+            bot._manual_leave = False   # moving/joining VC resets manual leave
+            if is_rl_running():
+                await auto_join_owner(member.guild)
+
+    # 2. Auto-disconnect if no human members remain in the bot's channel
+    for vc in list(bot.voice_clients):
         if vc.channel:
             human_members = [m for m in vc.channel.members if not m.bot]
             if len(human_members) == 0:
@@ -917,6 +1045,9 @@ async def on_ready():
     logger.success(f"Connected to Discord as {bot.user}")
     logger.divider()
 
+    # Track whether RL is running upon startup
+    bot._rl_was_running = is_rl_running()
+
     if not auto_status_loop.is_running():
         auto_status_loop.start()
         logger.info("Custom status auto-update loop started.")
@@ -924,6 +1055,13 @@ async def on_ready():
     if not monitor_game_status.is_running():
         monitor_game_status.start()
         logger.info("Game status monitor loop started.")
+
+    # Auto-join owner immediately on startup only if Rocket League is running
+    if bot._rl_was_running:
+        logger.info("Rocket League is running on startup. Joining voice channel...")
+        await auto_join_owner()
+    else:
+        logger.info("Rocket League is not running. Waiting for game launch...")
 
 
 async def main():

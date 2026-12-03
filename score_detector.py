@@ -25,6 +25,7 @@ REF_OFFSET_FROM_CENTER = REF_BOX_CENTER_X - REF_SCREEN_CENTER_X  # Should be neg
 
 DIFFERENCE_SIMILARITY_THRESHOLD = 0.90
 SAVED_IMAGE_SIMILARITY_THRESHOLD = 0.55
+MIN_WHITE_PIXELS = 300
 
 IMAGES_AMOUNT = 21
 IMAGES_DIR = "images"
@@ -58,43 +59,51 @@ def get_windows_by_title(title_text, exact = False):
 def is_foreground(bbox):
     return all([i >= 0 for i in bbox])
 
-def manipulate_image(img):
+def manipulate_image(img, threshold=170, dilate=3):
     # Convert to grayscale
     img = img.convert("L")
-    
-    # Thresholding: Convert pixels > 170 to 255 (white), others to 0 (black)
-    # This matches the previous cv2.threshold(grayA, 170, 255, cv2.THRESH_BINARY)
-    img = img.point(lambda p: 255 if p > 170 else 0)
 
-    # Dilation: MaxFilter(3) is similar to varying dilation, makes white regions thicker
-    img = img.filter(ImageFilter.MaxFilter(3))
+    # Thresholding: pixels > threshold become white, the rest black
+    img = img.point(lambda p: 255 if p > threshold else 0)
+
+    # Dilation: MaxFilter makes white strokes thicker
+    img = img.filter(ImageFilter.MaxFilter(dilate))
 
     return img
 
+
+# Live screenshots use a higher cutoff than the saved digits: the current
+# Rocket League HUD draws a dim "shadow" copy of each score digit, offset a few
+# pixels. At 170 that shadow survives and doubles the digit, so no saved image
+# matched well enough. 200 drops the shadow; the wider dilation restores the
+# stroke thickness the saved digits have.
+LIVE_THRESHOLD = 200
+LIVE_DILATE = 5
+
+# The score box position is only approximately right at non-1080p sizes
+# (it was a few pixels off on a 3440x1440 ultrawide), so we grab a padded area
+# and search for the best-aligned crop. Units: pixels at reference size.
+SEARCH_PAD = 8
+_calibrated_offset = {}   # (width, height, side) -> (dx, dy) of the best-aligned crop
+
 def compare_images(img1, img2):
-    # Calculate the root-mean-square difference between two images
-    # We use ImageChops to get the absolute difference
-    diff = ImageChops.difference(img1, img2)
-    
-    # Calculate RMS
-    h = diff.histogram()
-    sq = (value*((idx%256)**2) for idx, value in enumerate(h))
-    sum_of_squares = sum(sq)
-    rms = math.sqrt(sum_of_squares / float(img1.size[0] * img1.size[1]))
+    """
+    Calculate foreground Intersection over Union (IoU) between two binary images.
+    - If the captured image doesn't contain a minimum number of white pixels
+      (e.g., in game menus, loading screens, or podiums), returns 0.0 to prevent
+      false matches against thin digits like '1'.
+    - Returns IoU in the range [0.0, 1.0], where 1.0 is an exact match.
+    """
+    if img1.histogram()[255] < MIN_WHITE_PIXELS:
+        return 0.0
 
-    # Previous logic returned 1.0 for perfect match (matchTemplate)
-    # RMS returns 0 for perfect match.
-    # We need to invert it to match the existing logic structure roughly, 
-    # OR we can just return a similarity score based on RMS.
-    
-    # Simplification: Let's assume Maximum RMS is 255 (completely different)
-    # Similarity = 1 - (RMS / 255)
-    
-    similarity = 1.0 - (rms / 255.0)
-    return similarity
+    inter = ImageChops.multiply(img1, img2).histogram()[255]
+    union = ImageChops.lighter(img1, img2).histogram()[255]
+    return inter / union if union > 0 else 0.0
 
 
-def get_score_img():
+def get_score_img(side="left"):
+    """side: "left" (your team's score) or "right" (the other team's)."""
     hwnd = get_windows_by_title(ROCKET_LEAGUE_NAME)
 
     if not hwnd:
@@ -120,7 +129,9 @@ def get_score_img():
     center_x = window_width // 2
     
     # Apply the scaled offset to find where the box should be on this screen
-    scaled_offset = int(REF_OFFSET_FROM_CENTER * scale)
+    # The right box mirrors the left one around the screen center
+    offset = REF_OFFSET_FROM_CENTER if side == "left" else -REF_OFFSET_FROM_CENTER
+    scaled_offset = int(offset * scale)
     box_center_x = center_x + scaled_offset
 
     # Coordinates are: (Left, Top, Right, Bottom)
@@ -131,19 +142,67 @@ def get_score_img():
         int(REF_BOX[1] * scale) + current_box_height# Bottom 
     )
 
-    # Offset by the window position (in case game is not fullscreen at 0,0)
+    # Grow the box by SEARCH_PAD (scaled) on every side so best_match() can
+    # slide the crop around, then offset by the window position.
+    pad = int(SEARCH_PAD * scale)
     final_box = (
-        bbox[0] + crop_box[0],
-        bbox[1] + crop_box[1],
-        bbox[0] + crop_box[2],
-        bbox[1] + crop_box[3]
+        bbox[0] + crop_box[0] - pad,
+        bbox[1] + max(0, crop_box[1] - pad),
+        bbox[0] + crop_box[2] + pad,
+        bbox[1] + crop_box[3] + pad
     )
 
     img = ImageGrab.grab(final_box)
 
-    # Resize the image back to the reference size so we can compare it with saved images
-    # Image.LANCZOS is a high-quality resampling filter
-    img = img.resize((REF_BOX_WIDTH, REF_BOX_HEIGHT), Image.Resampling.LANCZOS)
+    # Resize back to reference scale so it lines up with the saved images
+    ref_size = (
+        max(REF_BOX_WIDTH, round(img.width / scale)),
+        max(REF_BOX_HEIGHT, round(img.height / scale)),
+    )
+    img = img.resize(ref_size, Image.Resampling.LANCZOS)
 
-    return manipulate_image(img)
+    return manipulate_image(img, LIVE_THRESHOLD, LIVE_DILATE), (window_width, window_height, side)
+
+
+def _score_at(region, dx, dy):
+    """Best (similarity, digit) for the reference-size crop at offset (dx, dy)."""
+    crop = region.crop((dx, dy, dx + REF_BOX_WIDTH, dy + REF_BOX_HEIGHT))
+    best, best_idx = -1.0, -1
+    for i, saved in enumerate(SAVED_IMAGES):
+        s = compare_images(crop, saved)
+        if s > best:
+            best, best_idx = s, i
+    return best, best_idx
+
+
+def best_match(side="left"):
+    """
+    Read one score box ("left" or "right") and return (similarity, digit index).
+    The first good read for a window size searches the whole padded area for
+    the best-aligned crop and remembers it; later reads only check +-1 pixel
+    around that spot, which keeps each tick cheap.
+    Raises RuntimeError if Rocket League isn't visible.
+    """
+    region, window_size = get_score_img(side)
+    max_dx = region.width - REF_BOX_WIDTH
+    max_dy = region.height - REF_BOX_HEIGHT
+
+    known = _calibrated_offset.get(window_size)
+    if known:
+        cx, cy = known
+        offsets = [(x, y) for x in range(cx - 1, cx + 2) for y in range(cy - 1, cy + 2)]
+    else:
+        offsets = [(x, y) for x in range(max_dx + 1) for y in range(max_dy + 1)]
+
+    best = (-1.0, -1, None)
+    for x, y in offsets:
+        if 0 <= x <= max_dx and 0 <= y <= max_dy:
+            s, idx = _score_at(region, x, y)
+            if s > best[0]:
+                best = (s, idx, (x, y))
+
+    if not known and best[0] > SAVED_IMAGE_SIMILARITY_THRESHOLD:
+        _calibrated_offset[window_size] = best[2]
+
+    return best[0], best[1]
 SAVED_IMAGES = load_images()
