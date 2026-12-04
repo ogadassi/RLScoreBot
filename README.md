@@ -1,6 +1,6 @@
 # RLScoreBot — Legacy Desktop Build
 
-A local Discord bot that watches your Rocket League game and automatically plays a sound effect in your voice channel whenever a goal is scored.
+A local Discord bot that watches your Rocket League game and plays a sound in your voice channel whenever a goal is scored: a random sound for your team's goals, and a slowed-down, pitched-down "sad version" for the other team's.
 
 > **Two builds exist.** This branch (`legacy/desktop-cv`) is the local desktop version.
 > The online cloud build lives on `master` and is hosted on Render.com.
@@ -11,11 +11,45 @@ A local Discord bot that watches your Rocket League game and automatically plays
 
 The bot uses **computer vision** to read your screen — no game mods or telemetry needed.
 
-1. Every 100ms it takes a screenshot of the score area at the top-centre of the Rocket League window.
-2. It converts the image to black-and-white and compares it against a library of reference score images.
-3. When a score change is confirmed across 3 consecutive frames, it triggers a goal.
-4. It plays a random MP3 from the `sounds/` folder in your Discord voice channel.
-5. When Rocket League closes, the bot gracefully exits and the CMD window closes.
+1. About 7 times a second it screenshots the two score boxes at the top of the Rocket League window: the left one (your team) and the right one (the other team).
+2. It turns each box into a black-and-white outline of the digit.
+3. **A goal is the digit changing shape and holding the new shape for 0.6 seconds.** Scores only go up by one, so the bot doesn't need to know which number it is, and one misread can't block later goals. The hold time stops goal-explosion flashes over the box from counting.
+4. Your team scores → it plays a random MP3 from `sounds/`. The other team scores → it plays a random sound in the sad version (see below).
+5. A box changing to a clear **0** means a new match: the count resets without a sound.
+6. When Rocket League closes, the bot gracefully exits and the CMD window closes.
+
+The reference images in `images/` (0–20) are only used to recognise a 0 and to put the score in the log. They come from an older HUD with thicker digits, so they can't reliably tell 2/3, 5/6 or 8/9 apart; comparing live reads with each other can.
+
+---
+
+## Sad Version
+
+When the other team scores, the bot plays a random sound **20% slower and lower in pitch**, like a record played too slow. The log marks it `(sad version)`.
+
+- Try it any time with `>sad` (random sound) or `>sad shuk` (a specific one).
+- To make it sadder or less sad, change `SAD_SPEED` in `RLScoreBot.py` (default `0.8`; lower = slower and deeper).
+
+---
+
+## Volume
+
+Every sound is kept at the same loudness: **-14 LUFS**, with peaks below -1.5 dB so nothing clips.
+
+- **On `>upload`**, the new file is normalized before it can play. The reply shows the change, e.g. `Volume: -24.1 -> -14.0 LUFS`.
+- **At startup and on `>refresh`**, any file added to or changed in `sounds/` outside the bot (e.g. copied in by hand) is normalized too. `normalized.json` remembers which files are already done, so this only takes a moment.
+- **`>normalize`** re-measures every file and fixes any that are off.
+- Files already within 0.5 dB of the target are never re-encoded, so quality doesn't degrade over repeated runs.
+- `.wav`, `.ogg`, `.flac` and `.m4a` files are converted to `.mp3` (the bot only plays MP3).
+
+How: ffmpeg measures the whole file first, then applies one fixed volume change. Very peaky songs, which that would leave too quiet to protect their peaks, get the full change plus a peak limiter.
+
+From the command line:
+
+```bash
+python normalize_sounds.py            # fix any new or changed files
+python normalize_sounds.py --recheck  # re-measure every file
+python normalize_sounds.py --report   # only list each file's loudness
+```
 
 ---
 
@@ -66,7 +100,7 @@ GEMINI_API_KEY=your_gemini_api_key_here   # optional — powers AI custom status
 Set `steam_launch.bat` as a Steam launch option so the bot opens automatically with Rocket League:
 
 ```
-"F:\Programming\new stuff\RLScoreBot\steam_launch.bat" %command%
+"F:\Programming\Projects\RLScoreBot - Rocket League goal sounds\steam_launch.bat" %command%
 ```
 
 This opens the bot in a visible CMD window and then launches Rocket League. When RL closes, the bot shuts down and the window closes automatically.
@@ -79,7 +113,7 @@ Double-click `start_bot.bat`, or run:
 python RLScoreBot.py
 ```
 
-`start_bot.bat` wraps the bot in a restart loop — crash exits (code 1) restart automatically, clean RL-close exits (code 2) close the window.
+`start_bot.bat` wraps the bot in a restart loop: a crash (exit code 1) restarts it after 5 seconds; a clean exit when RL closes (code 0 or 2) closes the window.
 
 ---
 
@@ -91,16 +125,17 @@ python RLScoreBot.py
 |---|---|
 | `>join` | Join your current voice channel and start goal detection |
 | `>leave` | Leave the voice channel and stop detection |
-| `>play [name]` | Play a sound by name, or a random sound if no name given |
+| `>play [name or number]` | Play a sound by name or by its number in `>list`, or a random one if omitted |
+| `>sad [name]` | Play the sad version of a sound (random if omitted) |
 
 ### Sound Library
 
 | Command | Description |
 |---|---|
 | `>list` | List all available sounds |
-| `>upload [name]` | Upload an `.mp3` file as a new sound (attach to message) |
-| `>refresh` | 🔒 Reload sounds from disk without restarting |
-| `>normalize` | 🔒 Normalize all sounds to -14 LUFS using ffmpeg |
+| `>upload [name]` | Upload an `.mp3` file as a new sound (attach to message); its volume is normalized automatically |
+| `>refresh` | 🔒 Reload sounds from disk and normalize any new or changed files |
+| `>normalize` | 🔒 Re-measure every sound and fix any that aren't at -14 LUFS |
 
 ### Stats & Info
 
@@ -134,16 +169,32 @@ python RLScoreBot.py
 
 | File | Purpose |
 |---|---|
-| `RLScoreBot.py` | Main bot — commands, goal detection loop, game monitor |
-| `score_detector.py` | CV module — screen capture, image comparison, score reading |
+| `RLScoreBot.py` | Main bot — commands, goal detection loop (`ScoreTracker`), game monitor |
+| `score_detector.py` | CV module — screen capture, reading a score box, comparing digit shapes |
 | `logger.py` | Colourised console logging |
-| `normalize_sounds.py` | Batch audio normalization via ffmpeg |
+| `normalize_sounds.py` | Volume normalization via ffmpeg (used by the bot and from the command line) |
+| `tests/` | Automated tests for goal detection and volume (see below) |
 | `utils.py` | Path helper |
 | `start_bot.bat` | Restart-loop launcher |
 | `steam_launch.bat` | Steam launch option wrapper |
 | `sounds/` | MP3 sound library |
 | `images/` | Reference score images (0–20) for CV comparison |
-| `stats.json` | Persistent goal and play count stats (auto-created) |
+| `stats.json` | Persistent goal and play count stats (auto-created, not in git) |
+| `statuses.json` | Saved AI-generated statuses, used as fallbacks (auto-created, not in git) |
+| `normalized.json` | Which sounds are already at the right volume (auto-created, not in git) |
+
+---
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Takes about 5 minutes; Rocket League doesn't need to be running.
+
+- **`test_goal_detection.py`**: every score 0–20 for both teams, both teams in one game, goal flashes, hidden box during replays, new matches, the bot starting mid-match, and how fast the sound follows the goal. Uses real score-box screenshots from play (`tests/fixtures/live/`) plus generated images for the scores those don't cover.
+- **`test_normalize.py`**: quiet, loud and peaky files reach -14 LUFS, `.wav` becomes `.mp3`, files already right are left alone, every file in `sounds/` is at the target, and `>upload` normalizes end to end.
 
 ---
 
@@ -151,7 +202,7 @@ python RLScoreBot.py
 
 | Problem | Fix |
 |---|---|
-| Bot doesn't detect goals | Make sure Rocket League is the foreground window. Check that `images/` folder exists with the reference PNGs. |
+| Bot doesn't detect goals | Rocket League must be visible (not minimized). Check the console for `Initialized … score = N` lines once a match starts. Check the `images/` folder exists with the reference PNGs. |
 | No sound plays | Check `ffmpeg.exe` is in the project folder. Make sure the bot is in a voice channel (`>join`). |
-| Bot exits immediately on launch | RL was not detected within 60 seconds of bot start. Launch RL first, or use `steam_launch.bat`. |
-| Sounds sound too loud/quiet | Run `>normalize` to batch-normalize the whole library to -14 LUFS. |
+| A sound is skipped | Only one sound plays at a time: a goal during another sound (e.g. a long sad version) is skipped and logged as `Already playing audio`. |
+| Sounds sound too loud/quiet | Run `>normalize`; it re-measures every file and fixes any that are off. |
