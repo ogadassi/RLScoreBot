@@ -1,5 +1,8 @@
 import win32gui
+import win32ui
+import win32con
 import math
+from typing import NamedTuple
 from PIL import Image, ImageGrab, ImageChops, ImageFilter
 # import numpy as np # Removed to avoid dependency issues on Py 3.14
 # import cv2 # Removed to avoid dependency issues on Py 3.14
@@ -102,6 +105,31 @@ def compare_images(img1, img2):
     return inter / union if union > 0 else 0.0
 
 
+def _grab(box):
+    """
+    Screenshot just `box` (left, top, right, bottom) of the screen.
+    ImageGrab.grab(bbox) captures the whole desktop and then crops, which took
+    ~80 ms per read on a 3440x1440 screen and made goal sounds come late;
+    copying only the box takes ~6 ms and gives the same pixels.
+    """
+    left, top, right, bottom = box
+    w, h = right - left, bottom - top
+    hdc = win32gui.GetWindowDC(0)
+    src = win32ui.CreateDCFromHandle(hdc)
+    mem = src.CreateCompatibleDC()
+    bmp = win32ui.CreateBitmap()
+    bmp.CreateCompatibleBitmap(src, w, h)
+    mem.SelectObject(bmp)
+    try:
+        mem.BitBlt((0, 0), (w, h), src, (left, top), win32con.SRCCOPY)
+        return Image.frombuffer("RGB", (w, h), bmp.GetBitmapBits(True), "raw", "BGRX", 0, 1)
+    finally:
+        win32gui.DeleteObject(bmp.GetHandle())
+        mem.DeleteDC()
+        src.DeleteDC()
+        win32gui.ReleaseDC(0, hdc)
+
+
 def get_score_img(side="left"):
     """side: "left" (your team's score) or "right" (the other team's)."""
     hwnd = get_windows_by_title(ROCKET_LEAGUE_NAME)
@@ -152,57 +180,111 @@ def get_score_img(side="left"):
         bbox[1] + crop_box[3] + pad
     )
 
-    img = ImageGrab.grab(final_box)
+    img = _grab(final_box)
 
     # Resize back to reference scale so it lines up with the saved images
     ref_size = (
         max(REF_BOX_WIDTH, round(img.width / scale)),
         max(REF_BOX_HEIGHT, round(img.height / scale)),
     )
-    img = img.resize(ref_size, Image.Resampling.LANCZOS)
+    img = img.resize(ref_size, Image.Resampling.LANCZOS).convert("L")
 
-    return manipulate_image(img, LIVE_THRESHOLD, LIVE_DILATE), (window_width, window_height, side)
+    return img, (window_width, window_height, side)
+
+
+class Reading(NamedTuple):
+    similarity: float    # how well the best saved digit matches (0..1)
+    digit: int           # that saved digit
+    margin: float        # similarity lead over the second-best digit
+    glyph: Image.Image   # thin black/white crop of the digit, for comparing live reads
 
 
 def _score_at(region, dx, dy):
-    """Best (similarity, digit) for the reference-size crop at offset (dx, dy)."""
+    """Reading for the reference-size crop at offset (dx, dy) of a thickened region."""
     crop = region.crop((dx, dy, dx + REF_BOX_WIDTH, dy + REF_BOX_HEIGHT))
-    best, best_idx = -1.0, -1
-    for i, saved in enumerate(SAVED_IMAGES):
-        s = compare_images(crop, saved)
-        if s > best:
-            best, best_idx = s, i
-    return best, best_idx
+    scores = sorted(((compare_images(crop, saved), i) for i, saved in enumerate(SAVED_IMAGES)), reverse=True)
+    (best, best_idx), (second, _) = scores[0], scores[1]
+    return Reading(best, best_idx, best - second, crop)
+
+
+def read_region(gray, offsets=None):
+    """
+    Read a grayscale score-box area at reference scale (it may be padded).
+    Returns (Reading, (x, y)) for the best-aligned crop among `offsets`
+    (default: every position). Template matching uses the thickened image;
+    Reading.glyph is the thin version at the same spot, because thickening
+    merges strokes in small two-digit scores (15/16 and 18/19 became
+    indistinguishable).
+    """
+    thick = manipulate_image(gray, LIVE_THRESHOLD, LIVE_DILATE)
+    max_dx = thick.width - REF_BOX_WIDTH
+    max_dy = thick.height - REF_BOX_HEIGHT
+    if offsets is None:
+        offsets = [(x, y) for x in range(max_dx + 1) for y in range(max_dy + 1)]
+
+    best, best_pos = None, None
+    for x, y in offsets:
+        if 0 <= x <= max_dx and 0 <= y <= max_dy:
+            r = _score_at(thick, x, y)
+            if best is None or r.similarity > best.similarity:
+                best, best_pos = r, (x, y)
+
+    x, y = best_pos
+    thin = gray.point(lambda p: 255 if p > LIVE_THRESHOLD else 0)
+    thin = thin.crop((x, y, x + REF_BOX_WIDTH, y + REF_BOX_HEIGHT))
+    return best._replace(glyph=thin), best_pos
+
+
+def _pixels(img):
+    return img.histogram()[255]
+
+
+def glyph_difference(a, b, shift=2, tolerance=3):
+    """
+    How many pixels of stroke one thin digit glyph has that the other lacks
+    (the larger of the two directions), allowing a couple of pixels of shift
+    and 1 px of edge jitter. Measured: reads of the same settled digit differ
+    by <= 2 px; the closest consecutive scores 0-20 (2/3, 5/6, 8/9, 15/16,
+    18/19 differ by one short stroke) by >= 32 px. Overall overlap can't
+    separate those: a live 2 and 3 overlap 84%. The saved digit images come
+    from an older, thicker HUD font, so they can't tell them apart either;
+    two live reads of the same HUD can.
+    """
+    best = None
+    near_a = a.filter(ImageFilter.MaxFilter(tolerance))
+    near_b_unmoved = b.filter(ImageFilter.MaxFilter(tolerance))
+    for dx in range(-shift, shift + 1):
+        for dy in range(-shift, shift + 1):
+            moved = ImageChops.offset(b, dx, dy)
+            near_b = ImageChops.offset(near_b_unmoved, dx, dy)
+            missing = _pixels(ImageChops.multiply(a, ImageChops.invert(near_b)))
+            added = _pixels(ImageChops.multiply(moved, ImageChops.invert(near_a)))
+            d = max(missing, added)
+            if best is None or d < best:
+                best = d
+    return best
 
 
 def best_match(side="left"):
     """
-    Read one score box ("left" or "right") and return (similarity, digit index).
+    Read one score box ("left" or "right") from the screen and return a Reading.
     The first good read for a window size searches the whole padded area for
     the best-aligned crop and remembers it; later reads only check +-1 pixel
     around that spot, which keeps each tick cheap.
     Raises RuntimeError if Rocket League isn't visible.
     """
-    region, window_size = get_score_img(side)
-    max_dx = region.width - REF_BOX_WIDTH
-    max_dy = region.height - REF_BOX_HEIGHT
+    gray, window_size = get_score_img(side)
 
     known = _calibrated_offset.get(window_size)
+    offsets = None
     if known:
         cx, cy = known
         offsets = [(x, y) for x in range(cx - 1, cx + 2) for y in range(cy - 1, cy + 2)]
-    else:
-        offsets = [(x, y) for x in range(max_dx + 1) for y in range(max_dy + 1)]
 
-    best = (-1.0, -1, None)
-    for x, y in offsets:
-        if 0 <= x <= max_dx and 0 <= y <= max_dy:
-            s, idx = _score_at(region, x, y)
-            if s > best[0]:
-                best = (s, idx, (x, y))
+    reading, pos = read_region(gray, offsets)
+    if not known and reading.similarity > SAVED_IMAGE_SIMILARITY_THRESHOLD:
+        _calibrated_offset[window_size] = pos
+    return reading
 
-    if not known and best[0] > SAVED_IMAGE_SIMILARITY_THRESHOLD:
-        _calibrated_offset[window_size] = best[2]
 
-    return best[0], best[1]
 SAVED_IMAGES = load_images()

@@ -28,3 +28,4 @@ env/
 dist/
 build/
 *.spec
+normalized.json

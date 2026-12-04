@@ -6,7 +6,6 @@ import re
 import json
 import time
 import aiohttp
-import functools
 from datetime import datetime as _dt, timezone, timedelta
 import discord
 from discord.ext import commands, tasks
@@ -123,6 +122,21 @@ def scan_sounds():
     return sound_map
 
 sounds = scan_sounds()
+
+async def normalize_new_sounds():
+    """Bring any sound added or changed outside >upload to the standard loudness."""
+    sounds_dir = utils.full_path(SOUNDS_DIR_NAME)
+    if not os.path.isdir(sounds_dir):
+        return 0
+    results = await asyncio.to_thread(normalize_sounds.ensure_normalized, sounds_dir)
+    fixed = 0
+    for f, ok, msg in results:
+        if not ok:
+            logger.error(f"Could not normalize {f}: {msg}")
+        elif "->" in msg:
+            fixed += 1
+            logger.info(f"Normalized volume of {f}: {msg}")
+    return fixed
 
 def random_sound():
     if not sounds:
@@ -442,16 +456,23 @@ async def upload_cmd(ctx, *, custom_name: str = None):
     dest_path = os.path.join(sounds_dir, save_filename)
     await attachment.save(dest_path)
 
+    # Bring it to the same loudness as every other sound before it can play
+    ok, volume_msg = await asyncio.to_thread(normalize_sounds.normalize_file, dest_path)
+    if ok:
+        await asyncio.to_thread(normalize_sounds.ensure_normalized, sounds_dir)   # records it as done
+        logger.success(f"Sound uploaded and normalized ({volume_msg}): {dest_path}")
+    else:
+        logger.error(f"Uploaded sound could not be normalized ({volume_msg}): {dest_path}")
+
     global sounds
     sounds = scan_sounds()
 
-    logger.success(f"Sound uploaded and saved to: {dest_path}")
-
     embed = discord.Embed(
-        title="✅ Sound Uploaded!",
+        title="✅ Sound Uploaded!" if ok else "⚠️ Sound Uploaded, volume NOT adjusted",
         description=f"Saved as: **`{save_filename}`**\nTotal sounds: **{len(sounds)}**",
-        color=discord.Color.green(),
+        color=discord.Color.green() if ok else discord.Color.orange(),
     )
+    embed.add_field(name="Volume", value=volume_msg, inline=False)
     embed.add_field(name="How to play it", value=f"`>play {os.path.splitext(save_filename)[0]}`", inline=False)
     await ctx.send(embed=embed)
 
@@ -460,55 +481,45 @@ async def upload_cmd(ctx, *, custom_name: str = None):
 @owner_only()
 async def refresh_cmd(ctx):
     global sounds
+    fixed = await normalize_new_sounds()
     sounds = scan_sounds()
     logger.success(f"Sound library refreshed: {len(sounds)} sounds loaded")
-    await ctx.send(f"✅ Sound library reloaded! **{len(sounds)}** sounds active.")
+    note = f" Adjusted the volume of **{fixed}** new/changed file(s)." if fixed else ""
+    await ctx.send(f"✅ Sound library reloaded! **{len(sounds)}** sounds active.{note}")
 
 
-@bot.command(name="normalize", help="Normalize all sounds to -14 LUFS")
+@bot.command(name="normalize", help="Re-check every sound and bring it to -14 LUFS")
 @owner_only()
 async def normalize_cmd(ctx):
     sounds_dir = utils.full_path(SOUNDS_DIR_NAME)
-    files = [
-        f for f in sorted(os.listdir(sounds_dir))
-        if os.path.splitext(f)[1].lower() in normalize_sounds.SUPPORTED_EXTS
-    ] if os.path.isdir(sounds_dir) else []
-
-    if not files:
-        await ctx.send("❌ No audio files found in the sounds folder.")
+    if not os.path.isdir(sounds_dir):
+        await ctx.send("❌ No sounds folder found.")
         return
 
-    status_msg = await ctx.send(f"🔊 Normalizing **{len(files)}** tracks to **-14 LUFS**... this may take a moment.")
+    status_msg = await ctx.send("🔊 Measuring every sound and fixing any that aren't at **-14 LUFS**... this may take a minute.")
+    results = await asyncio.to_thread(normalize_sounds.ensure_normalized, sounds_dir, recheck=True)
 
-    ok_count = 0
-    err_count = 0
-    failed_names = []
+    global sounds
+    sounds = scan_sounds()
 
-    loop = asyncio.get_event_loop()
-    for filename in files:
-        path = os.path.join(sounds_dir, filename)
-        success, msg = await loop.run_in_executor(
-            None, functools.partial(normalize_sounds.normalize_file, path, -14.0)
-        )
-        if success:
-            ok_count += 1
-        else:
-            err_count += 1
-            failed_names.append(filename)
-            logger.error(f"Normalize failed for {filename}: {msg}")
+    changed = [(f, m) for f, ok, m in results if ok and "->" in m]
+    failed  = [(f, m) for f, ok, m in results if not ok]
+    for f, m in failed:
+        logger.error(f"Normalize failed for {f}: {m}")
 
     embed = discord.Embed(
         title="🔊 Normalization Complete",
-        color=discord.Color.green() if err_count == 0 else discord.Color.orange(),
+        color=discord.Color.green() if not failed else discord.Color.orange(),
     )
-    embed.add_field(name="✅ Normalized", value=str(ok_count), inline=True)
-    embed.add_field(name="❌ Failed", value=str(err_count), inline=True)
-    if failed_names:
-        embed.add_field(
-            name="Failed Files",
-            value="\n".join(f"`{n}`" for n in failed_names[:10]),
-            inline=False,
-        )
+    embed.add_field(name="✅ Already right", value=str(len(results) - len(changed) - len(failed)), inline=True)
+    embed.add_field(name="🔧 Adjusted", value=str(len(changed)), inline=True)
+    embed.add_field(name="❌ Failed", value=str(len(failed)), inline=True)
+    if changed:
+        embed.add_field(name="Adjusted Files",
+                        value="\n".join(f"`{f}` {m}" for f, m in changed[:10]), inline=False)
+    if failed:
+        embed.add_field(name="Failed Files",
+                        value="\n".join(f"`{f}` {m[:80]}" for f, m in failed[:10]), inline=False)
     embed.set_footer(text="Target: -14 LUFS")
 
     await status_msg.delete()
@@ -622,49 +633,74 @@ async def test_cmd(ctx):
 
 class ScoreTracker:
     """
-    Follows one team's score box. A new reading only counts once it has been
-    seen on 3 reads in a row; update() returns True when that team scored.
+    Follows one team's score box; update() returns True when that team scored.
+
+    The saved digit images come from an older HUD font and can't reliably
+    tell 2/3, 5/6, 6/8, 8/9 apart, and "must read exactly score+1" meant one
+    misread stopped every later goal. So a goal is "the digit in the box
+    changed shape and held the new shape for STABLE_SECONDS": scores only go
+    up by one, so we don't need to know which digit it is. The saved images
+    are only used to spot a clear 0 (new match) and to put a number in the log.
     """
+    CHANGE_PIXELS  = 15     # glyph_difference above this = a different digit (noise <= 2, real changes >= 32)
+    STABLE_SECONDS = 0.6    # a new shape must hold this long (goal flashes are shorter)
+    STABLE_READS   = 3      # ...and for at least this many reads
+    ZERO_MARGIN    = 0.08   # how clearly a read must be "0" to count as a new match
+    GOAL_COOLDOWN  = 4.0    # seconds after a goal while the digit animates in
+
     def __init__(self, name):
-        self.name = name
-        self.consecutive_frames = 0
-        self.last_detected_idx  = -1
-        self.score              = -1
+        self.name            = name
+        self.score           = -1     # -1 = not read yet
+        self.glyph           = None   # the digit shape currently on screen
+        self.candidate       = None   # a different shape we're waiting to confirm
+        self.candidate_hits  = 0
+        self.candidate_since = 0.0
+        self.cooldown_until  = 0.0
 
-    def update(self, best_match, best_match_idx):
-        if best_match <= score_detector.SAVED_IMAGE_SIMILARITY_THRESHOLD:
-            self.consecutive_frames = 0
-            self.last_detected_idx  = -1
+    def _differs(self, a, b):
+        return score_detector.glyph_difference(a, b) > self.CHANGE_PIXELS
+
+    def update(self, reading):
+        now = time.monotonic()
+        if reading.similarity <= score_detector.SAVED_IMAGE_SIMILARITY_THRESHOLD:
+            # Box hidden or unreadable (menus, replays, loading, goal flash)
+            self.candidate, self.candidate_hits = None, 0
             return False
 
-        if best_match_idx == self.last_detected_idx:
-            self.consecutive_frames += 1
+        if self.glyph is not None and not self._differs(reading.glyph, self.glyph):
+            self.glyph = reading.glyph   # follow tiny drift in how it's drawn
+            self.candidate, self.candidate_hits = None, 0
+            return False
+
+        # The box shows something other than the known digit: wait until it holds
+        if self.candidate is not None and not self._differs(reading.glyph, self.candidate):
+            self.candidate_hits += 1
         else:
-            self.consecutive_frames = 1
-            self.last_detected_idx  = best_match_idx
-
-        if self.consecutive_frames < 3:
+            self.candidate, self.candidate_hits, self.candidate_since = reading.glyph, 1, now
+        if self.candidate_hits < self.STABLE_READS or now - self.candidate_since < self.STABLE_SECONDS:
             return False
 
-        if self.score == -1:
-            self.score = best_match_idx
+        first_read = self.glyph is None
+        self.glyph = reading.glyph
+        self.candidate, self.candidate_hits = None, 0
+
+        if first_read:
+            self.score = reading.digit
             logger.detection("Initialized", f"{self.name} score = {self.score}")
             return False
 
-        if best_match_idx == 0:
+        if now < self.cooldown_until:
+            return False   # the scoring animation settling, not a new goal
+
+        if reading.digit == 0 and reading.margin >= self.ZERO_MARGIN:
             if self.score != 0:
                 logger.detection("Game reset", f"{self.name} score → 0")
-                self.score = 0
+            self.score = 0
             return False
 
-        if best_match_idx == self.score + 1:
-            self.score = best_match_idx
-            self.consecutive_frames = 0
-            return True
-
-        if best_match_idx != self.score:
-            self.consecutive_frames = 0
-        return False
+        self.score += 1
+        self.cooldown_until = now + self.GOAL_COOLDOWN
+        return True
 
 
 our_score   = ScoreTracker("our")     # left box: your team → normal sound
@@ -684,13 +720,13 @@ async def check_goal(guild):
         theirs = await asyncio.to_thread(score_detector.best_match, "right")
 
         before = our_score.score
-        if our_score.update(*ours):
+        if our_score.update(ours):
             logger.goal(before, our_score.score)
             record_goal()
             play_sound(voice_client, random_sound())
 
         before = their_score.score
-        if their_score.update(*theirs):
+        if their_score.update(theirs):
             logger.detection("Their goal", f"score {before} → {their_score.score}")
             play_sound(voice_client, random_sound(), sad=True)
 
@@ -1040,6 +1076,14 @@ async def status_sync_cmd(ctx):
         await ctx.send("❌ Failed to update status. Check bot console logs for details.")
 
 
+async def _startup_volume_check():
+    global sounds
+    fixed = await normalize_new_sounds()
+    if fixed:
+        sounds = scan_sounds()
+        logger.success(f"Volume check: adjusted {fixed} sound(s) to -14 LUFS")
+
+
 @bot.event
 async def on_ready():
     logger.success(f"Connected to Discord as {bot.user}")
@@ -1055,6 +1099,10 @@ async def on_ready():
     if not monitor_game_status.is_running():
         monitor_game_status.start()
         logger.info("Game status monitor loop started.")
+
+    if not getattr(bot, "_checked_volumes", False):
+        bot._checked_volumes = True
+        asyncio.create_task(_startup_volume_check())
 
     # Auto-join owner immediately on startup only if Rocket League is running
     if bot._rl_was_running:

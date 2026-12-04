@@ -4,7 +4,7 @@ from PIL import Image
 
 print("Capturing debug image...")
 try:
-    # Get the processed image
+    # Get the grayscale score area as the bot sees it
     img, _ = score_detector.get_score_img()
     print("Capture successful!")
     
